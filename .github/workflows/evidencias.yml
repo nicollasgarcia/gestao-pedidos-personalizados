@@ -1,0 +1,83 @@
+name: Evidencias do MVP
+on:
+  push:
+    paths:
+      - '.github/workflows/evidencias.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  screenshots:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt playwright
+      - run: python -m playwright install --with-deps chromium
+      - name: Executar aplicação e capturar fluxo real
+        run: |
+          python - <<'PY'
+          import secrets, tempfile, threading
+          from pathlib import Path
+          from datetime import datetime, timedelta
+          from zoneinfo import ZoneInfo
+          from werkzeug.serving import make_server
+          from werkzeug.security import generate_password_hash
+          from playwright.sync_api import sync_playwright
+          from app import create_app
+          from db import db, init_db
+
+          with tempfile.TemporaryDirectory() as tmp:
+              app = create_app({'SECRET_KEY': secrets.token_hex(32), 'DATABASE': str(Path(tmp)/'demo.sqlite3'), 'SESSION_COOKIE_SECURE': False})
+              password = secrets.token_urlsafe(24)
+              with app.app_context():
+                  init_db()
+                  db().execute("INSERT INTO usuario(nome,email,senha_hash,perfil) VALUES (?,?,?,?)", ('Operador Teste','demo@example.invalid',generate_password_hash(password,method='scrypt:131072:8:1'),'operador'))
+                  now = datetime.now(ZoneInfo('America/Sao_Paulo'))
+                  for i,sku in enumerate(['BOLSA-NOME','MOCHILA-LOGO','CAMISETA-FRASE'],1):
+                      deadline = (now+timedelta(hours=i*8)).strftime('%Y-%m-%dT%H:%M')
+                      db().execute("INSERT INTO pedido(codigo,marketplace,loja,sku,quantidade,prazo,usuario_id) VALUES (?,?,?,?,?,?,?)",(f'PED-{i:03}', 'Mercado Livre','Loja Demonstracao',sku,2,deadline,1))
+                  db().commit()
+              server = make_server('127.0.0.1', 8765, app)
+              thread = threading.Thread(target=server.serve_forever, daemon=True)
+              thread.start()
+              Path('capturas').mkdir(exist_ok=True)
+              try:
+                  with sync_playwright() as p:
+                      browser = p.chromium.launch()
+                      page = browser.new_page(viewport={'width':1440,'height':1050}, device_scale_factor=1)
+                      page.goto('http://127.0.0.1:8765/login')
+                      page.get_by_label('E-mail').fill('demo@example.invalid')
+                      page.get_by_label('Senha').fill(password)
+                      page.get_by_role('button',name='Entrar').click()
+                      page.get_by_role('heading',name='Painel de pedidos').wait_for()
+                      page.screenshot(path='capturas/01-painel.png',full_page=True)
+                      page.get_by_role('row').filter(has_text='PED-001').get_by_role('link',name='Conferir').click()
+                      page.get_by_label('Nome ou frase').fill('Lara')
+                      page.get_by_label('Local de aplicação (obrigatório)').fill('Frente')
+                      page.get_by_label('Observações').fill('Aplicar centralizado')
+                      page.get_by_role('button',name='Salvar nova personalização').click()
+                      page.get_by_text('Informações salvas.',exact=False).wait_for()
+                      page.screenshot(path='capturas/02-personalizacao.png',full_page=True)
+                      page.get_by_role('button',name='Validar personalizações conferidas').click()
+                      page.get_by_text('Pedido validado. Liberação autorizada.',exact=False).wait_for()
+                      # Percorrer controles usando Tab até o botão, mostrando o foco real.
+                      for _ in range(20):
+                          page.keyboard.press('Tab')
+                          if page.evaluate("document.activeElement.textContent.trim() === 'Liberar para produção'"):
+                              break
+                      assert page.evaluate("document.activeElement.matches(':focus-visible') && document.activeElement.textContent.trim() === 'Liberar para produção'")
+                      page.screenshot(path='capturas/03-acessibilidade.png',full_page=True)
+                      page.keyboard.press('Enter')
+                      page.get_by_text('Pedido liberado para produção.',exact=False).first.wait_for()
+                      browser.close()
+              finally:
+                  server.shutdown()
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: capturas-mvp
+          path: capturas/*.png
+          if-no-files-found: error
